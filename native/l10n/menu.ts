@@ -6,6 +6,8 @@ import * as ui from "starhermit:ui";
 import { applyLocaleDirection, fontForLocale, localeFontPending, localeFontReady, prepareLocaleFont } from "./font.ts";
 
 const names = files.readJson("assets/localization/locales.json") as unknown as Record<string, string>;
+// The shipped languages: strings.locales holds only the tables loaded so far (the active chain).
+const shipped = Object.keys(names).filter((locale) => files.exists(`assets/l10n/common/${locale}.json`));
 // Language, Automatic, More settings, Close. This menu owns its labels, so symbolic
 // game message keys and English-text game keys work identically.
 type MenuLabels = readonly [string, string, string, string];
@@ -42,18 +44,30 @@ const text = (): MenuLabels => {
   return labels[strings.locale] || labels[strings.locale.split("-")[0] || "en"] || ENGLISH;
 };
 
+/** A chosen locale's tables, loaded before strings.setLanguage: while none is loaded the chain still
+ * starts from the default locale, so the change fires no strings.onChange for the loaders to hear. */
+function loadLocaleTables(locale: string): void {
+  if (locale === "auto" || strings.locales.includes(locale)) return;
+  for (const kind of ["common", "strings"]) {
+    const path = `assets/l10n/${kind}/${locale}.json`;
+    if (files.exists(path)) strings.load({ [locale]: files.readJson(path) });
+  }
+}
+
 function readChoice(): void {
   const value = settings.get("ui.language");
   const saved = typeof value === "string" ? value :
     value && typeof value === "object" && !Array.isArray(value) ? value.choice : null;
-  choice = typeof saved === "string" && (saved === "auto" || strings.locales.includes(saved)) ? saved : "auto";
+  choice = typeof saved === "string" && (saved === "auto" || shipped.includes(saved)) ? saved : "auto";
+  loadLocaleTables(choice);
   strings.setLanguage(choice === "auto" ? null : choice);
 }
 
 async function choose(locale: string): Promise<void> {
-  const resolved = locale === "auto" ? strings.bestLocale(preferences().language, strings.locales) || "en-US" : locale;
+  const resolved = locale === "auto" ? strings.bestLocale(preferences().language, shipped) || "en-US" : locale;
   if (!await prepareLocaleFont(resolved)) return;
   choice = locale;
+  loadLocaleTables(locale);
   strings.setLanguage(locale === "auto" ? null : locale);
   settings.set("ui.language", { choice: locale });
 }
@@ -96,7 +110,7 @@ function drawLanguageMenu(): void {
       });
     }
     if (!visible) return;
-    const available = strings.locales.filter((locale) => !!names[locale]);
+    const available = shipped;
     for (const locale of available) void prepareLocaleFont(locale);
     const width = Math.max(120, Math.min(420, f.width / scale - 64));
     const height = Math.max(80, Math.min(380, f.height / scale - 220));

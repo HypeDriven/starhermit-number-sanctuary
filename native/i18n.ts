@@ -19,7 +19,7 @@ function loadGameStrings(dir: string): void {
   try {
     let tag = "en";
     try {
-      const language = preferences().language;
+      const language = strings.language || preferences().language; // the game's own choice (setLanguage) first
       if (language) tag = language;
     } catch { /* preferences are not ready while the module is still loading */ }
     const want = stringLocalesFor(tag);
