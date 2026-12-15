@@ -20,14 +20,14 @@ import { openLocalizedOptions as __l10nOptions } from "./l10n/menu.ts";
 // Time is the runtime's fixed steps: the round clock advances by them while a
 // round runs unpaused, so a hidden window or slow frames never cost time.
 import "./i18n.ts";
-import { clipboard, frame, levelSettings, onFixedUpdate, onOverlay, onQuit, onStart, onSuspend, onUpdate } from "starhermit:engine";
+import { clipboard, frame, levelSettings, onFixedUpdate, onOverlay, onQuit, onRender, onStart, onSuspend, onUpdate } from "starhermit:engine";
 import { bindingLabel, onAction, onPointerButton, onTouch, type ActionEvent } from "starhermit:input";
 import * as draw from "starhermit:draw";
 import * as ui from "starhermit:ui";
 import { requestSignIn } from "starhermit:platform";
 import { setMuted } from "starhermit:audio";
 import * as audio from "./audio.ts";
-import { Game, type Doc, type Mode, type Round, type RoundEvent } from "./game.ts";
+import { Game, type Doc, type HintStep, type Mode, type Records, type Round, type RoundEvent } from "./game.ts";
 import { T } from "./i18n.ts";
 import * as platform from "./platform.ts";
 import { lookFor } from "./quality.ts";
@@ -35,20 +35,26 @@ import * as render from "./render.ts";
 import { initStyles } from "./style.ts";
 
 const SIZE = 9;
-const MODES: Mode[] = ["learn", "journey", "daily", "practice", "challenge"];
+const MODES = Game.MODES;
 
 // ------------------------------------------------------------------ state
 const rand = Game.makeRng((Date.now() ^ 0x5EED) >>> 0);
 let round: Round = Game.newRound("learn", 1); // replaced in onStart
 let best: Record<string, number> = {};
+let records: Records = { bestSeconds: {}, dailyTrophies: [], seasonClears: {} };
 let paused = false;
 let settingsOpen = false;
 let settingsOpenedFrame = 0;
+let picker: "season" | "difficulty" | "records" | null = null;
+let pickerOpenedFrame = 0;
 let touched = false; // the player acted since start (a late account save then keeps this round)
 let lbLine: [string, Record<string, string | number>?] | null = null;
 let postedSeed: string | null = null;
 let padDigit = 5;
 let padActive = false; // the gamepad's chosen pad digit shows once it is used
+let pencil = false;
+let highlightedDigit = 0;
+let hintStep: HintStep | null = null;
 let toast: ui.Toast | null = null;
 let shownProgress = 0;
 
@@ -59,8 +65,12 @@ function showToast(text: string): void {
   toast = ui.toast!(text, { duration: 3.2, style: ["toast", "toast-text"], dismissible: false });
 }
 
-function buildDoc(): Doc { return { best, round: Game.roundDoc(round) }; }
-function boardView(): render.BoardView { return round; }
+function buildDoc(): Doc { return { best, ...records, round: Game.roundDoc(round) }; }
+function boardView(): render.BoardView {
+  const house = new Set<number>();
+  if (round.selected !== -1) for (let i = 0; i < SIZE * SIZE; i++) if (Game.sharesHouse(round.selected, i)) house.add(i);
+  return { ...round, house, clashes: Game.conflictingCells(round), highlightedDigit };
+}
 /** refresh(): the scene shows the round, the save is written. */
 function refresh(): void {
   render.setBoard(boardView());
@@ -69,12 +79,13 @@ function refresh(): void {
 
 // ------------------------------------------------------------------ actions
 function answer(ev: RoundEvent): void {
+  if (ev && ev !== "select") hintStep = null;
   switch (ev) {
     case "select": audio.play("select"); break;
     case "place": audio.play("place"); touched = true; break;
     case "invalid": audio.play("invalid"); render.flashInvalid(round.selected); break;
     case "mistake": audio.play("invalid"); render.flashInvalid(round.selected); touched = true; break;
-    case "erase": audio.play("erase"); touched = true; break;
+    case "erase": case "undo": case "redo": audio.play("erase"); touched = true; break;
     case "none": case "note": case "clear": touched = true; break;
     case "hint": audio.play("hint"); touched = true; break;
     case "solve": touched = true; finishRound(); break;
@@ -84,16 +95,35 @@ function answer(ev: RoundEvent): void {
 }
 const playing = (): boolean => !paused && !round.gameOver;
 function selectCell(idx: number): void { if (!paused) answer(Game.select(round, idx)); }
-function enterDigit(d: number): void { if (!paused) answer(Game.enterDigit(round, d)); }
+function enterDigit(d: number): void {
+  if (!playing() || !Number.isInteger(d) || d < 1 || d > SIZE) return;
+  highlightedDigit = d;
+  const event = pencil ? Game.toggleNote(round, d) : (round.given[round.selected] ? null : Game.enterDigit(round, d));
+  if (event) answer(event);
+  else render.setBoard(boardView());
+}
 function eraseCell(): void { if (!paused) answer(Game.eraseCell(round)); }
-function toggleNote(): void { if (!paused) answer(Game.toggleNote(round)); }
-function showHint(): void { if (!paused) answer(Game.hint(round)); }
+function toggleNote(): void { if (playing()) { pencil = !pencil; audio.play("select"); } }
+function undo(): void { if (playing()) answer(Game.undo(round)); }
+function redo(): void { if (playing()) answer(Game.redo(round)); }
+function changeAutoCheck(): void { round.autoCheck = !round.autoCheck; touched = true; platform.saveDoc(); }
+function changeTimer(): void { Game.setTimer(round, !round.timerOn); touched = true; platform.saveDoc(); }
+function changeStone(): void { round.lightBoard = !round.lightBoard; touched = true; refresh(); }
+function showHint(): void {
+  if (!playing()) return;
+  if (hintStep && "digit" in hintStep) { placeHint(); return; }
+  hintStep = Game.explainNext(round);
+  if (hintStep && "cell" in hintStep) answer(Game.select(round, hintStep.cell));
+  audio.play("hint");
+}
+function placeHint(): void { if (playing() && hintStep) answer(Game.applyHintStep(round, hintStep)); }
 function moveSelection(dr: number, dc: number): void { if (!paused) answer(Game.moveSelection(round, dr, dc)); }
 
 function finishRound(): void {
   const p = Game.scoreParts(round);
   const key = round.difficulty;
   if (best[key] == null || p.total > best[key]!) best[key] = p.total;
+  Game.recordClear(records, round);
   audio.play("solve");
   lbLine = null;
   // Signed in only: a solved puzzle (every mode but Learn) goes to the high-score board, once per round.
@@ -107,21 +137,39 @@ function finishRound(): void {
   }
 }
 function clearBoard(): void {
+  pencil = false;
+  highlightedDigit = 0;
   answer(Game.clearBoard(round));
   paused = false;
   lbLine = null;
 }
 /** restartRound: a new puzzle of the mode (the Daily's own grid again). */
 function restartRound(): void {
-  round = Game.newRound(round.mode, Game.nextSeed(round.mode, rand, platform.nowMs()));
-  paused = false;
-  lbLine = null;
-  touched = true;
-  refresh();
+  if (round.mode === "season" && round.season != null && round.seasonIndex != null) startSeasonPuzzle(round.season, round.seasonIndex);
+  else setMode(round.mode, round.difficulty);
 }
-function setMode(m: Mode): void {
+function setMode(m: Mode, difficulty?: Round["difficulty"]): void {
+  if (m === "season") { openPicker("season"); return; }
+  startRound(Game.newRound(m, Game.nextSeed(m, rand, platform.nowMs()), difficulty));
+}
+function startSeasonPuzzle(month: number, index: number): void {
+  const piece = Game.seasonPuzzles(month)[index];
+  if (!piece) return;
+  const next = Game.newRound("season", piece.seed, piece.difficulty);
+  next.season = month;
+  next.seasonIndex = index;
+  startRound(next);
+}
+function startRound(next: Round): void {
   audio.play("mode");
-  round = Game.newRound(m, Game.nextSeed(m, rand, platform.nowMs()));
+  next.autoCheck = round.autoCheck;
+  next.lightBoard = round.lightBoard;
+  Game.setTimer(next, round.timerOn);
+  round = next;
+  picker = null;
+  pencil = false;
+  hintStep = null;
+  highlightedDigit = 0;
   paused = false;
   lbLine = null;
   touched = true;
@@ -139,11 +187,17 @@ function openSettings(): void {
   settingsOpen = true;
   settingsOpenedFrame = frame().frame;
 }
+function openPicker(kind: NonNullable<typeof picker>): void {
+  if (playing()) setPaused(true);
+  settingsOpen = false;
+  picker = kind;
+  pickerOpenedFrame = frame().frame;
+}
 
 // ------------------------------------------------------------------ input
 const DIRS: Record<string, [number, number]> = { up: [-1, 0], down: [1, 0], left: [0, -1], right: [0, 1] };
 function onGameAction(e: ActionEvent): void {
-  if (!e.pressed || settingsOpen || frame().overlayOpen) return;
+  if (!e.pressed || settingsOpen || picker || frame().overlayOpen) return;
   const a = e.action;
   const fromPad = e.source === "gamepad";
   if (DIRS[a]) {
@@ -167,6 +221,8 @@ function onGameAction(e: ActionEvent): void {
       enterDigit(padDigit);
       break;
     case "note": toggleNote(); break;
+    case "undo": undo(); break;
+    case "redo": redo(); break;
     case "hint": showHint(); break;
     case "clear": clearBoard(); break;
     case "restart": restartRound(); break;
@@ -282,18 +338,18 @@ function topBar(L: Layout): void {
     if (L.phone) {
       ui.column("topbar-col", () => {
         ui.row("title-row", titleRow, { width: inner, justify: "space-between", align: "center", spacing: 12 });
-        const w3 = (inner - 10) / 3, w2 = (inner - 5) / 2;
+        const w3 = (inner - 10) / 3;
         ui.column(T("aria.modes"), () => {
           ui.row("modes-1", () => { for (const m of MODES.slice(0, 3)) modeBtn(m, w3); }, { spacing: 5 });
-          ui.row("modes-2", () => { for (const m of MODES.slice(3)) modeBtn(m, w2); }, { spacing: 5 });
+          ui.row("modes-2", () => { for (const m of MODES.slice(3)) modeBtn(m, w3); }, { spacing: 5 });
         }, { spacing: 5, role: "radiogroup" });
       }, { spacing: 8 });
     } else if (!fits()) {
       // too narrow for one row (a small landscape window): the tabs share a second row
       ui.column("topbar-col", () => {
         ui.row("title-row", titleRow, { width: inner, justify: "space-between", align: "center", spacing: 12 });
-        const w5 = (inner - 4 * 5) / 5;
-        ui.row(T("aria.modes"), () => { for (const m of MODES) modeBtn(m, w5); }, { spacing: 5, role: "radiogroup" });
+        const width = (inner - (MODES.length - 1) * 5) / MODES.length;
+        ui.row(T("aria.modes"), () => { for (const m of MODES) modeBtn(m, width); }, { spacing: 5, role: "radiogroup" });
       }, { spacing: 4 });
     } else {
       ui.row("topbar-row", () => {
@@ -307,14 +363,41 @@ function topBar(L: Layout): void {
 
 function statusLine(): string {
   const bestTxt = best[round.difficulty] != null ? T("status.best", { best: best[round.difficulty]! }) : "";
-  return T("status.line", {
+  return T(round.timerOn ? "status.line" : "status.untimed", {
     difficulty: T(`diff.${round.difficulty}`), filled: Game.filledCount(round), score: Game.computeScore(round),
     mistakes: round.mistakes, time: fmtTime(Game.elapsedSeconds(round)),
   }) + bestTxt;
 }
+function calendarLabel(value: number): string {
+  return value.toString().replace(/^(\d{4})(\d{2})(\d{2})?$/, (_all, year, month, day) => `${year}-${month}${day ? `-${day}` : ""}`);
+}
+function completionLine(width: number): void {
+  if (round.mode === "daily" && records.dailyTrophies.includes(round.puzzleSeed)) {
+    para(T("status.dailyTrophy", { date: calendarLabel(round.puzzleSeed) }), width, "readout");
+  }
+  if (round.mode === "season" && round.season !== null && records.seasonClears[round.season] === 31) {
+    para(T("status.seasonMedal", { month: calendarLabel(round.season) }), width, "readout");
+  }
+}
+function seasonResultAction(width: number): void {
+  const month = round.season;
+  const currentIndex = round.seasonIndex;
+  if (month === null || currentIndex === null) return;
+  const pieces = Game.seasonPuzzles(month);
+  const mask = records.seasonClears[month] ?? 0;
+  const next = pieces.map((_piece, index) => (currentIndex + index + 1) % pieces.length)
+    .find((index) => !(mask & (1 << index)));
+  if (next === undefined) {
+    button(T("mode.season"), "overlay-btn", () => openPicker("season"), { id: "season-results-picker", width });
+    return;
+  }
+  const label = T("btn.seasonGrid", { index: next + 1, difficulty: T(`diff.${pieces[next]!.difficulty}`) });
+  button(label, "overlay-btn", () => startSeasonPuzzle(month, next), { id: "season-next-grid", width });
+}
 function cellValue(i: number): string {
   if (round.board[i]) return round.given[i] ? T("cell.fixed", { digit: round.board[i]! }) : String(round.board[i]);
-  return round.notes.has(i) ? T("cell.marked") : T("cell.empty");
+  const notes = Game.noteDigits(round, i);
+  return notes.length ? T("cell.candidates", { digits: notes.join(", ") }) : T("cell.empty");
 }
 function cellName(i: number): string {
   return T("cell.at", { row: Math.floor(i / SIZE) + 1, col: (i % SIZE) + 1, value: cellValue(i) });
@@ -337,6 +420,18 @@ function playerLine(width: number, size: number): void {
   para(`${name} · ${T(`sync.${st}`)}`, width, "readout", size);
 }
 
+function hintOffer(width: number): void {
+  if (!hintStep || !playing()) return;
+  const step = hintStep;
+  const house = step.kind === "hidden" ? T(step.house === "row" ? "cell.row" : step.house === "column" ? "cell.column" : "cell.box", { number: step.number }) : "";
+  const message = step.kind === "naked" ? T("info.nakedSingle", { digit: step.digit })
+    : step.kind === "hidden" ? T("info.hiddenSingle", { digit: step.digit, house })
+    : step.kind === "elimination" ? T("info.elimination", { digit: step.digit, options: step.ruledOut.join(", ") })
+    : step.kind === "review" ? T("info.reviewHint") : T("info.noSingle");
+  para(message, width, "readout");
+  if ("digit" in step) button(T("btn.placeHint"), "action-btn", placeHint, { id: "hint-place", width });
+}
+
 function statusPanel(L: Layout): void {
   const y = topH / L.sc + 8;
   // A phone's status strip spans the window; a small landscape window's spans the room left of the controls.
@@ -345,6 +440,9 @@ function statusPanel(L: Layout): void {
     const w = L.phone ? L.lw - 16 : L.lw - 8 - 8 - 210 - 8;
     const r = ui.id("status").place(T("aria.statusPanel"), { anchor: "top-start", x: 8, y }, () => {
       para(statusLine(), w - 20, "status-text", 12);
+      completionLine(w - 20);
+      if (round.selected !== -1 && round.notes.has(round.selected)) para(cellValue(round.selected), w - 20, "readout", 12);
+      hintOffer(w - 20);
       playerLine(w - 20, 12);
       ui.column("progress-wrap", () => progressBar(w - 20), { padding: { top: 4 } });
     }, { style: "panel", width: w, padding: { top: 6, bottom: 6, start: 10, end: 10 }, spacing: 4 });
@@ -357,7 +455,10 @@ function statusPanel(L: Layout): void {
   const r = ui.id("status").place(T("aria.statusPanel"), { anchor: "top-start", x: L.short ? 8 : 18, y: topH / L.sc + (L.short ? 8 : 18) }, () => {
     ui.style(__l10nStyle("panel-h"), __l10nStyle(L.short ? { text: { size: 13 } } : {})).heading(T("panel.status"));
     para(statusLine(), inner, "status-text", L.short ? 12 : undefined);
-    if (!L.short) para(round.selected === -1 ? T("cell.none") : cellName(round.selected), inner, "readout");
+    completionLine(inner);
+    hintOffer(inner);
+    if (L.short && round.selected !== -1 && round.notes.has(round.selected)) para(cellValue(round.selected), inner, "readout", 12);
+    else if (!L.short) para(round.selected === -1 ? T("cell.none") : cellName(round.selected), inner, "readout");
     playerLine(inner, 12);
     ui.column("progress-wrap", () => {
       ui.style(__l10nStyle("progress-label")).label(T("panel.progress"));
@@ -370,7 +471,7 @@ function statusPanel(L: Layout): void {
 function padButton(d: number, width: number, height: number, size: number): void {
   const exhausted = Game.digitCount(round, d) >= SIZE;
   button(String(d), exhausted ? "pad-dim" : "pad-btn", () => { padDigit = d; enterDigit(d); },
-    { width, height, size, selected: padActive && padDigit === d, id: `pad-${d}` });
+    { width, height, size, selected: highlightedDigit === d || (padActive && padDigit === d), id: `pad-${d}` });
 }
 function eraseButton(width: number, height: number): void {
   // named "Erase selected cell" for screen readers (the old aria-label), showing "Erase"
@@ -379,14 +480,16 @@ function eraseButton(width: number, height: number): void {
 }
 function actionButtons(width: number, perRow: number, height: number, size: number, gap: number): void {
   const list: [string, () => void, boolean?][] = [
-    [keyed("btn.mark", "note"), toggleNote, round.selected !== -1 && round.notes.has(round.selected)],
+    [keyed("btn.mark", "note"), toggleNote, pencil],
     [keyed("btn.hint", "hint"), showHint],
+    [keyed("btn.undo", "undo"), undo],
+    [keyed("btn.redo", "redo"), redo],
     [keyed("btn.clear", "clear"), clearBoard],
     [keyed("btn.restart", "restart"), restartRound],
     [keyed("btn.pause", "pause"), () => setPaused(!paused)],
     [keyed(platform.isMuted() ? "btn.unmute" : "btn.mute", "mute"), toggleMute, platform.isMuted()],
   ];
-  const ids = ["act-note", "act-hint", "act-clear", "act-restart", "act-pause", "act-mute"];
+  const ids = ["act-note", "act-hint", "act-undo", "act-redo", "act-clear", "act-restart", "act-pause", "act-mute"];
   const w = (width - gap * (perRow - 1)) / perRow;
   ui.column("actions", () => {
     for (let r = 0; r * perRow < list.length; r++) {
@@ -479,7 +582,7 @@ function overlay(L: Layout): void {
         [T("score.mistakes", { n: round.mistakes }), p.mistakePenalty, false],
         [T("score.hints", { n: round.hints }), p.hintPenalty, false],
         [T("score.solve"), p.solveBonus, false],
-        [T("score.time", { time: fmtTime(Game.elapsedSeconds(round)) }), p.timeBonus, false],
+        ...(round.timed ? [[T("score.time", { time: fmtTime(Game.elapsedSeconds(round)) }), p.timeBonus, false] as [string, number, boolean]] : []),
         [T("score.total"), p.total, true],
       ];
       ui.column("score-list", () => {
@@ -492,7 +595,9 @@ function overlay(L: Layout): void {
         }
       }, { spacing: 6, padding: { top: 6 } });
       if (lbLine) para(T(lbLine[0], lbLine[1]), inner, "hint-line");
-      para(T("overlay.again"), inner, "hint-line");
+      completionLine(inner);
+      if (round.mode === "season") seasonResultAction(inner);
+      else para(T("overlay.again"), inner, "hint-line");
     } else {
       ui.style(__l10nStyle("overlay-h")).heading(T("overlay.paused"));
       para(T("overlay.pausedHint"), inner, "hint-line");
@@ -517,22 +622,77 @@ function settingsDialog(L: Layout): void {
         ui.style(__l10nStyle("dialog-h")).heading(T("settings.title"));
         button(T("settings.close"), "action-btn", () => { settingsOpen = false; }, { id: "settings-close", width: Math.max(80, tw(T("settings.close"), "action-btn", "button") + 28) });
       }, { width: inner, justify: "space-between", align: "center" });
-      ui.column("account", () => {
-        ui.style(__l10nStyle("section-h")).heading(T("account.title"));
-        if (!platform.signedIn()) {
-          para(T("account.signInHint"), inner, "account-hint");
-          button(T("starhermit.signIn"), "account-btn", () => { settingsOpen = false; void requestSignIn().catch(() => undefined); }, { id: "sign-in" });
-        } else {
-          button(T("starhermit.invite"), "account-btn", copyInvite, { id: "invite" });
-        }
-      }, { spacing: 6, padding: { top: 6 } });
-      ui.widget("settings-rule", { role: "none", size: { width: inner, height: 1 }, draw: (rr) => draw.box(rr.x, rr.y, rr.width, 1, "rule") });
-      button(T("settings.options"), "account-btn", () => { settingsOpen = false; __l10nOptions(); }, { id: "options", width: inner });
+      const content = (width: number): void => {
+        ui.column("settings-items", () => {
+          ui.column("account", () => {
+            ui.style(__l10nStyle("section-h")).heading(T("account.title"));
+            if (!platform.signedIn()) {
+              para(T("account.signInHint"), width, "account-hint");
+              button(T("starhermit.signIn"), "account-btn", () => { settingsOpen = false; void requestSignIn().catch(() => undefined); }, { id: "sign-in" });
+            } else {
+              button(T("starhermit.invite"), "account-btn", copyInvite, { id: "invite" });
+            }
+          }, { spacing: 6, padding: { top: 6 } });
+          ui.widget("settings-rule", { role: "none", size: { width, height: 1 }, draw: (rr) => draw.box(rr.x, rr.y, rr.width, 1, "rule") });
+          button(T("settings.autoCheck"), "action-btn", changeAutoCheck, { id: "auto-check", width, selected: round.autoCheck });
+          button(T("settings.timer"), "action-btn", changeTimer, { id: "timer", width, selected: round.timerOn });
+          para(T("settings.timerRecord"), width, "info", 12);
+          button(T("settings.lightBoard"), "action-btn", changeStone, { id: "light-stone", width, selected: round.lightBoard });
+          button(T("settings.bands"), "account-btn", () => openPicker("difficulty"), { id: "practice-bands", width });
+          button(T("settings.records"), "account-btn", () => openPicker("records"), { id: "records", width });
+          button(T("settings.options"), "account-btn", () => { settingsOpen = false; __l10nOptions(); }, { id: "options", width });
+        }, { width, spacing: 10 });
+      };
+      if (L.lh < 570) ui.scrollArea("settings-scroll", { width: inner, height: Math.max(100, L.lh - 126) }, () => content(inner - 12));
+      else content(inner);
     }, { width: inner, spacing: 10 });
   });
   // The Escape that opened it (from the pause key path) must not close it at once.
   if (!still && frame().frame > settingsOpenedFrame + 1) settingsOpen = false;
 }
+function pickerDialog(L: Layout): void {
+  if (!picker) return;
+  const kind = picker;
+  const width = Math.min(420, L.lw - 58);
+  const height = Math.max(90, Math.min(L.lh - 160, 300));
+  const title = T(kind === "season" ? "mode.season" : kind === "difficulty" ? "settings.bands" : "settings.records");
+  const open = ui.dialog("round-picker", title, true, () => {
+    ui.scrollArea("picker-scroll", { width, height }, () => {
+      ui.column("picker-items", () => {
+        if (kind === "difficulty" || kind === "records") {
+          for (const difficulty of Game.DIFFICULTIES) {
+            const label = T(`diff.${difficulty}`);
+            const seconds = records.bestSeconds[difficulty];
+            const text = T("status.bandRecord", { difficulty: label, time: seconds === undefined ? "—" : fmtTime(seconds) });
+            if (kind === "difficulty") button(text, "action-btn", () => setMode("practice", difficulty), { id: `band-${difficulty}`, width: width - 12 });
+            else para(text, width - 16, "readout");
+          }
+        }
+        if (kind === "season") {
+          const month = Game.seasonMonth(platform.nowMs());
+          const pieces = Game.seasonPuzzles(month);
+          const mask = records.seasonClears[month] ?? 0;
+          const cleared = pieces.filter((_piece, i) => mask & (1 << i)).length;
+          para(T("status.seasonProgress", { month: calendarLabel(month), count: cleared }), width - 16, "readout");
+          if (mask === 31) para(T("status.seasonMedal", { month: calendarLabel(month) }), width - 16, "readout");
+          for (const [i, piece] of pieces.entries()) {
+            const text = T("btn.seasonGrid", { index: i + 1, difficulty: T(`diff.${piece.difficulty}`) });
+            button(`${mask & (1 << i) ? "✓ " : ""}${text}`, "action-btn", () => startSeasonPuzzle(month, i), { id: `season-grid-${i + 1}`, width: width - 12 });
+          }
+        }
+        if (kind === "records") {
+          for (const [month, mask] of Object.entries(records.seasonClears).sort().reverse()) {
+            if (mask === 31) para(T("status.seasonMedal", { month: calendarLabel(Number(month)) }), width - 16, "readout");
+          }
+          for (const day of [...records.dailyTrophies].reverse()) para(T("status.dailyTrophy", { date: calendarLabel(day) }), width - 16, "readout");
+        }
+      }, { width: width - 12, spacing: 6 });
+    });
+    button(T("settings.close"), "action-btn", () => { picker = null; }, { id: "picker-close", width });
+  });
+  if (!open && frame().frame > pickerOpenedFrame + 1) picker = null;
+}
+
 function copyInvite(): void {
   const link = platform.inviteLink();
   if (!link) { showToast(T("starhermit.inviteFailed")); return; }
@@ -589,9 +749,12 @@ function adopt(doc: Doc): boolean {
   const merged = Game.mergeSaveDocs(local, doc);
   let changed = JSON.stringify(merged.best) !== JSON.stringify(best);
   best = merged.best;
-  if (merged.round !== local.round && !touched) {
-    const r = Game.restoreRound(merged.round);
-    if (r) {
+  const nextRecords = { bestSeconds: merged.bestSeconds, dailyTrophies: merged.dailyTrophies, seasonClears: merged.seasonClears };
+  changed ||= JSON.stringify(nextRecords) !== JSON.stringify(records);
+  records = nextRecords;
+  if (doc.round && !touched) {
+    const r = Game.restoreRound(doc.round);
+    if (r && JSON.stringify(Game.roundDoc(r)) !== JSON.stringify(local.round)) {
       round = r;
       round.selected = -1;
       paused = false;
@@ -608,6 +771,7 @@ onStart(() => {
   initStyles();
   const doc = platform.loadDoc();
   best = doc.best;
+  records = { bestSeconds: doc.bestSeconds, dailyTrophies: doc.dailyTrophies, seasonClears: doc.seasonClears };
   const restored = doc.round ? Game.restoreRound(doc.round) : null;
   round = restored ?? Game.newRound("learn", Game.nextSeed("learn", rand, platform.nowMs()));
   // A solved round restores with its results and frozen score (not posted again).
@@ -618,11 +782,18 @@ onStart(() => {
   platform.initPlatform();
   setMuted(platform.isMuted());
   render.setBoard(boardView());
-  platform.saveDoc();
 });
 
+let previousAmbience = 0;
+let ambience = 0;
 onFixedUpdate((step) => {
-  if (playing() && !settingsOpen && !frame().overlayOpen) round.elapsedMs += step * 1000;
+  previousAmbience = ambience;
+  if (!ui.preferences().reducedMotion) ambience += step;
+  if (playing() && round.timerOn && !settingsOpen && !picker && !frame().overlayOpen) round.elapsedMs += step * 1000;
+});
+
+onRender((interpolation) => {
+  render.animate(previousAmbience + (ambience - previousAmbience) * interpolation);
 });
 
 // The page hidden or the runtime's Options opened over the game pauses a running round (visibilitychange).
@@ -641,6 +812,7 @@ onUpdate(__l10nRender((dt) => {
   overlay(L);
   boardTargets();
   settingsDialog(L);
+  pickerDialog(L);
   playfield(L);
   // the progress bar's 0.2 s ease-out (style.css transition)
   const p = Game.computeProgress(round);
@@ -659,7 +831,7 @@ onUpdate(__l10nRender((dt) => {
     if (cell >= 0) selectCell(cell);
     else if (round.selected !== -1) { round.selected = -1; refresh(); }
   }
-  render.update(dt);
+  render.update();
   render.drawDigits();
 }));
 

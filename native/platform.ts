@@ -23,11 +23,10 @@ import {
 } from "starhermit:platform";
 import { saves, settings as store } from "starhermit:storage";
 import { mergeSaveDocs, normalizeDoc, readForeign } from "../src/round.js";
-
-export interface SaveDoc { best: Record<string, number>; round: unknown }
+import type { Doc as SaveDoc } from "./game.ts";
 
 let lastSavedAt = 0;
-let current: () => SaveDoc = () => ({ best: {}, round: null });
+let current: () => SaveDoc = () => ({ best: {}, bestSeconds: {}, dailyTrophies: [], seasonClears: {}, round: null });
 let adoptFn: (doc: SaveDoc) => boolean = () => false;
 
 /** main.ts: what the live document is, and how a document from elsewhere is merged into it (whether it changed). */

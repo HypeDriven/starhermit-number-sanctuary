@@ -5,6 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as R from '../src/round.js';
+import { countSolutions } from '../rules.js';
 
 const openCells = (r) => r.board.map((v, i) => (v ? -1 : i)).filter((i) => i >= 0);
 
@@ -23,6 +24,23 @@ test('daily seed is the UTC date; other modes draw fresh seeds', () => {
   const rand = R.makeRng(42);
   const a = R.nextSeed('practice', rand, ms), b = R.nextSeed('practice', rand, ms);
   assert.notEqual(a, b);
+});
+
+test('Quick, Expert and Master have distinct clue counts and seeded unique solutions', () => {
+  const sizes = { quick: [32, 32], expert: [58, 58], master: [60, 61] };
+  for (const [difficulty, [lo, hi]] of Object.entries(sizes)) {
+    const boards = new Set();
+    for (let seed = 1; seed <= 12; seed++) {
+      const r = R.newRound('practice', seed * 8761, difficulty);
+      const holes = openCells(r).length;
+      assert.ok(holes >= lo && holes <= hi);
+      assert.equal(countSolutions(r.board), 1);
+      for (let i = 0; i < 81; i++) if (r.given[i]) assert.equal(r.board[i], r.grid[i]);
+      assert.deepEqual(R.restoreRound(R.roundDoc(r)).board, r.board);
+      boards.add(r.board.join(''));
+    }
+    assert.equal(boards.size, 12);
+  }
 });
 
 test('entries: clue refused, illegal digit is a mistake, same digit erases, solving ends the round', () => {
@@ -75,6 +93,54 @@ test('hints fill the selected or first open cell and cost 25; clear resets the c
   assert.equal(ev, 'solve');
 });
 
+test('candidate notes clear only the placed digit from peers, with clock-preserving Undo and Redo', () => {
+  const r = R.newRound('learn', 77);
+  const [cell, peer] = openCells(r).flatMap((i) => openCells(r).filter((j) => R.sharesHouse(i, j)).map((j) => [i, j]))[0];
+  const digit = r.grid[cell], other = digit === 1 ? 2 : 1;
+  R.select(r, peer);
+  R.toggleNote(r, digit);
+  R.toggleNote(r, other);
+  R.select(r, cell);
+  R.enterDigit(r, digit);
+  assert.deepEqual(R.noteDigits(r, peer), [other]);
+  r.elapsedMs = 24500;
+  R.undo(r);
+  assert.equal(r.board[cell], 0);
+  assert.equal(r.elapsedMs, 24500);
+  assert.deepEqual(R.noteDigits(r, peer), [digit, other].sort((a, b) => a - b));
+  R.redo(r);
+  assert.equal(r.board[cell], digit);
+  assert.deepEqual(R.noteDigits(r, peer), [other]);
+});
+
+test('permissive mode keeps a clash until its digit changes, and restores it from a save', () => {
+  const r = R.newRound('learn', 77);
+  const cell = openCells(r)[0];
+  const peer = r.board.findIndex((digit, i) => digit && R.sharesHouse(i, cell));
+  r.autoCheck = false;
+  R.select(r, cell);
+  assert.equal(R.enterDigit(r, r.board[peer]), 'place');
+  assert.ok(R.conflictingCells(r).has(cell) && R.conflictingCells(r).has(peer));
+  assert.deepEqual(R.explainNext(r), { kind: 'review', cell });
+  const restored = R.restoreRound(R.roundDoc(r));
+  assert.equal(restored.autoCheck, false);
+  assert.ok(R.conflictingCells(restored).has(cell));
+  R.select(restored, cell);
+  R.eraseCell(restored);
+  assert.equal(R.conflictingCells(restored).size, 0);
+});
+
+test('learning hints explain a forced digit without placing it until accepted', () => {
+  const r = R.newRound('learn', 77);
+  const step = R.explainNext(r);
+  assert.ok(step.kind === 'naked' || step.kind === 'hidden');
+  assert.equal(r.board[step.cell], 0);
+  assert.equal(r.hints, 0);
+  assert.equal(R.applyHintStep(r, step), 'hint');
+  assert.equal(r.board[step.cell], step.digit);
+  assert.equal(r.hints, 1);
+});
+
 test('a saved round restores from its seed with the player digits; solved rounds keep their time', () => {
   const r = R.newRound('challenge', 4242);
   const cell = openCells(r)[0];
@@ -104,7 +170,43 @@ test('mergeSaveDocs: best per difficulty keeps the higher score; rounds by progr
   assert.equal(R.mergeSaveDocs(a, { round: round(1, 5, true) }).round.gameOver, true);
   assert.equal(R.mergeSaveDocs(a, { round: round(2, 60) }).round, a.round);
   assert.equal(R.mergeSaveDocs({ best: {} }, b).round, b.round);
-  assert.deepEqual(R.mergeSaveDocs(null, null), { best: {}, round: null });
+  assert.deepEqual(R.mergeSaveDocs(null, null), { best: {}, bestSeconds: {}, dailyTrophies: [], seasonClears: {}, round: null });
+});
+
+test('timed records, daily trophies and seasonal clears merge without duplicates', () => {
+  const records = R.mergeSaveDocs(null, null);
+  const date = Date.UTC(2026, 11, 2);
+  const daily = R.newRound('daily', R.dailySeed(date));
+  daily.gameOver = true;
+  daily.completedElapsed = 75;
+  R.recordClear(records, daily);
+  R.recordClear(records, daily);
+  assert.deepEqual(records.dailyTrophies, [20261202]);
+  assert.equal(records.bestSeconds.hard, 75);
+  R.setTimer(daily, false);
+  assert.equal(R.scoreParts(daily).timeBonus, 525, 'switching after a clear preserves its result');
+  daily.gameOver = false;
+  R.setTimer(daily, false);
+  R.setTimer(daily, true);
+  daily.gameOver = true;
+  daily.completedElapsed = 3;
+  assert.equal(R.scoreParts(daily).timeBonus, 0);
+  R.recordClear(records, daily);
+  assert.equal(records.bestSeconds.hard, 75);
+  const month = R.seasonMonth(date);
+  const grids = R.seasonPuzzles(month);
+  assert.equal(new Set(grids.map(({ seed }) => seed)).size, 5);
+  for (let i = 0; i < 4; i++) {
+    const season = R.newRound('season', grids[i].seed, grids[i].difficulty);
+    season.season = month; season.seasonIndex = i; season.gameOver = true; season.completedElapsed = 120 + i;
+    R.recordClear(records, season);
+    assert.equal(R.restoreRound(R.roundDoc(season)).seasonIndex, i);
+  }
+  assert.equal(records.seasonClears[month], 15);
+  const reconciled = R.mergeSaveDocs(records, { bestSeconds: { hard: 61 }, dailyTrophies: [20261201, 20261202], seasonClears: { [month]: 16 } });
+  assert.equal(reconciled.bestSeconds.hard, 61);
+  assert.deepEqual(reconciled.dailyTrophies, [20261201, 20261202]);
+  assert.equal(reconciled.seasonClears[month], 31);
 });
 
 test('the browser build\'s cloud save (JS SDK save.json text) reads as a document', () => {
@@ -113,7 +215,7 @@ test('the browser build\'s cloud save (JS SDK save.json text) reads as a documen
   const doc = R.readForeign(text);
   assert.deepEqual(doc.best, { hard: 812 });
   assert.equal(doc.round.puzzleSeed, 20261027);
-  assert.deepEqual(R.readForeign(JSON.stringify({ best: {}, round: { mode: 'x' } })), { best: {}, round: null });
+  assert.deepEqual(R.readForeign(JSON.stringify({ best: {}, round: { mode: 'x' } })), R.mergeSaveDocs(null, null));
   assert.equal(R.readForeign('not json'), null);
   assert.equal(R.readForeign(null), null);
 });

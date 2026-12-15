@@ -260,18 +260,21 @@ scene.add(fireflies);
 // look's label size.
 let digitSheet: OffscreenCanvas | null = null;
 let digitSize = 0;
+let lightStone = false;
+let lightInk = false;
 function paintDigits(size: number): void {
-  if (digitSheet && digitSize === size) return;
+  if (digitSheet && digitSize === size && lightInk === lightStone) return;
   digitSize = size;
+  lightInk = lightStone;
   const cv = new OffscreenCanvas(size * 9, size);
   const ctx = cv.getContext("2d");
   ctx.font = __l10nCanvasFont("bold 96px sans-serif");
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.shadowColor = "rgba(0,0,0,0.55)";
+  ctx.shadowColor = lightStone ? "rgba(255,255,255,0.6)" : "rgba(0,0,0,0.55)";
   ctx.shadowBlur = 8 * size / 128;
   ctx.shadowOffsetY = 3 * size / 128;
-  ctx.fillStyle = "#ffffff";
+  ctx.fillStyle = lightStone ? "#243037" : "#ffffff";
   for (let d = 1; d <= 9; d++) {
     ctx.save();
     ctx.translate((d - 1) * size, 0);
@@ -283,12 +286,25 @@ function paintDigits(size: number): void {
 }
 
 // -- the round's state on the tiles ---------------------------------------------------------------------
-export interface BoardView { board: readonly number[]; given: readonly boolean[]; notes: { has(i: number): boolean }; selected: number }
+export interface BoardView {
+  board: readonly number[]; given: readonly boolean[]; notes: ReadonlyMap<number, number>;
+  selected: number; house: ReadonlySet<number>; clashes: ReadonlySet<number>; highlightedDigit: number; lightBoard: boolean;
+}
 let view: BoardView | null = null;
 let flash: { idx: number; until: number } | null = null;
 let look: Look | null = null;
 
 function tileColor(v: BoardView, idx: number): number {
+  if (v.clashes.has(idx)) return lightStone ? 0xf39891 : COLOR_INVALID;
+  if (v.highlightedDigit !== 0 && v.board[idx] === v.highlightedDigit) return lightStone ? 0xf6c867 : 0xa76b20;
+  if (lightStone) {
+    if (v.house.has(idx)) return v.board[idx] ? (v.given[idx] ? 0xefc487 : 0x9fce9d) : (v.notes.has(idx) ? 0xc4ace8 : 0xa3cbdf);
+    return v.board[idx] ? (v.given[idx] ? 0xf2d8ad : 0xc0dcba) : (v.notes.has(idx) ? 0xdad1ef : 0xe7e2ce);
+  }
+  if (v.house.has(idx)) {
+    if (!v.board[idx]) return v.notes.has(idx) ? 0x906ccc : 0x468ac4;
+    return v.given[idx] ? 0xc67c4f : 0x4f9c79;
+  }
   if (v.board[idx]) return v.given[idx] ? COLOR_GIVEN : COLOR_PLACED;
   return v.notes.has(idx) ? COLOR_NOTE : COLOR_EMPTY;
 }
@@ -309,6 +325,13 @@ function paintTile(idx: number): void {
 /** The round's board (updateCellVisual for every cell, updateSelectionVisual). */
 export function setBoard(v: BoardView): void {
   view = v;
+  if (lightStone !== v.lightBoard) {
+    lightStone = v.lightBoard;
+    boardMat.color.setHex(lightStone ? 0xe0ccb0 : 0x3a4750);
+    plinthTop.color.setHex(lightStone ? 0xd0b790 : 0x55636d);
+    plinthSide.color.setHex(lightStone ? 0xad947b : 0x5a6670);
+    if (digitSize) paintDigits(digitSize);
+  }
   for (let i = 0; i < SIZE * SIZE; i++) paintTile(i);
   selectedRing.visible = v.selected !== -1;
   if (v.selected !== -1) selectedRing.position.set(cellX(v.selected), 0.4, cellZ(v.selected));
@@ -327,6 +350,9 @@ const envMats: [MeshStandardMaterial | MeshPhysicalMaterial, number][] = [
   [boardMat, 1], [plinthTop, 0.3], [plinthSide, 0.3], [stone, 0.3],
   ...tiles.flatMap((t) => [[t.plain, 1], [t.detailed, 0.3], [t.satin, 0.3]] as [MeshStandardMaterial | MeshPhysicalMaterial, number][]),
 ];
+// The courtyard uses baked textures with no projected decals.
+for (const [material] of envMats) material.receiveDecals = false;
+for (const tile of tiles) tile.lambert.receiveDecals = false;
 /** applyGraphics: the look's shadows, detail, tile shading, occlusion, reflections, particles and post effects. */
 export function applyLook(next: Look): void {
   if (look && JSON.stringify(look) === JSON.stringify(next)) return;
@@ -459,7 +485,19 @@ export function drawDigits(): void {
   const s = digitSize;
   for (let i = 0; i < SIZE * SIZE; i++) {
     const d = view.board[i];
-    if (!d) continue;
+    if (!d) {
+      const mask = view.notes.get(i);
+      if (!mask) continue;
+      const rect = cellRect(i);
+      const size = Math.min(rect.width, rect.height) * 0.32;
+      for (let digit = 1; digit <= SIZE; digit++) {
+        if (!(mask & (1 << digit))) continue;
+        const x = rect.x + rect.width * (((digit - 1) % 3 + .5) / 3) - size / 2;
+        const y = rect.y + rect.height * ((Math.floor((digit - 1) / 3) + .5) / 3) - size / 2;
+        draw.image(digitSheet, x, y, size, size, { source: { x: (digit - 1) * s, y: 0, width: s, height: s } });
+      }
+      continue;
+    }
     const x = cellX(i), z = cellZ(i);
     const c = toWindow(x, 0.55, z);
     const e = toWindow(x + camRight.x, 0.55 + camRight.y, z + camRight.z);
@@ -470,20 +508,20 @@ export function drawDigits(): void {
 }
 
 // -- the frame ---------------------------------------------------------------------------------------
-let animTime = 0;
 const tmpColor = new Color();
-/** Gentle ambient motion (animateScene): firefly drift, lantern flicker, a breathing ring; the camera fitted to the
- * playfield; a refused digit's flash ends. */
-export function update(dt: number): void {
+/** Fit the camera to the playfield and clear expired input feedback. */
+export function update(): void {
   const f = frame();
   if (f.width > 0 && f.height > 0) {
     const key = `${f.width}x${f.height}:${pf.x},${pf.y},${pf.w},${pf.h}`;
     if (key !== fitKey) { fitKey = key; frameCamera(f.width, f.height); }
   }
   if (flash && f.time >= flash.until) { const i = flash.idx; flash = null; paintTile(i); }
+}
+
+/** Draw the fireflies, lanterns and selection ring between fixed steps. */
+export function animate(tm: number): void {
   if (preferences().reducedMotion) { ringMat.color.copy(RING_COLOR).multiplyScalar(1.4); return; }
-  animTime += Math.min(0.25, Math.max(0, dt));
-  const tm = animTime;
   ringMat.color.copy(tmpColor.copy(RING_COLOR).multiplyScalar(1.3 + 0.3 * Math.sin(tm * 2.4)));
   if (lanternGroup.visible) {
     for (const fl of lanternFlames) {

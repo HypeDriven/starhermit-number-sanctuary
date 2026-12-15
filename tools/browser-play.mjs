@@ -52,10 +52,10 @@ const url = `http://127.0.0.1:${server.address().port}/`;
 
 const desktop = [
   ['until', 'No cell selected.'], ['shot', 'start'],
-  ['key', 'ArrowUp'], ['wait', 300], ['key', 'KeyN'], ['wait', 300], ['expect', 'Cell row 5, column 5: marked, empty'], ['shot', 'mark'],
-  ['cell', 'Cell row 9, column 9:'], ['wait', 500], ['expect', 'Cell row 9, column 9'],
-  ['role', 'Hint (H)'], ['wait', 500], ['expect', 'Score -'], ['shot', 'hint'],
-  ['reload'], ['until', 'Score -'], ['expect', 'marked, empty'], ['shot', 'reloaded'],
+  ['key', 'ArrowUp'], ['until', 'Cell row 5, column 5'],
+  ['role', 'Hint (H)'], ['until', 'Place this digit'], ['role', 'Place this digit'], ['until', 'Score -'], ['shot', 'hint'],
+  ['cell', /^Cell row \d+, column \d+: empty$/], ['wait', 500], ['role', 'Mark (N)'], ['wait', 500], ['role', '1'], ['wait', 500], ['until', 'Candidates: 1'], ['shot', 'mark'],
+  ['reload'], ['until', 'Score -'], ['expect', 'Candidates: 1'], ['shot', 'reloaded'],
   ['key', 'KeyP'], ['wait', 500], ['expect', 'Press P or click Resume to continue.'], ['shot', 'paused'],
   ['role', 'Settings'], ['wait', 600], ['expect', 'Options: graphics, sound, language, controls'], ['shot', 'settings'],
   ['role', 'Close'], ['wait', 500], ['role', 'Resume'], ['wait', 500],
@@ -63,8 +63,9 @@ const desktop = [
   ['key', 'KeyR'], ['wait', 800], ['expect', 'Mistakes 0'], ['role', 'Journey'], ['wait', 800], ['expect', 'Medium'], ['shot', 'journey'],
 ];
 const phone = [
-  ['until', 'Mistakes 0'], ['shot', 'start'], ['cell', 'Cell row 9, column 9:'], ['wait', 500], ['role', 'Hint (H)'], ['wait', 500],
-  ['role', 'Erase selected cell'], ['wait', 500], ['role', 'Mark (N)'], ['wait', 500], ['expect', 'marked, empty'], ['shot', 'mark'],
+  ['until', 'Mistakes 0'], ['shot', 'start'], ['cell', 'Cell row 9, column 9:'], ['wait', 500],
+  ['role', 'Hint (H)'], ['until', 'Place this digit'], ['role', 'Place this digit'], ['until', 'Score -'],
+  ['role', 'Erase selected cell'], ['wait', 500], ['role', 'Mark (N)'], ['role', '1'], ['until', 'Candidates: 1'], ['shot', 'mark'],
   ['role', 'Practice'], ['wait', 800], ['expect', 'Easy'], ['hints', 'Sanctuary complete'], ['wait', 800], ['shot', 'results'],
 ];
 const landscape = [
@@ -81,7 +82,9 @@ const { launchChrome } = await import('/home/albert/games/tools/gpu-chrome.mjs')
 const { browser, gpu, close } = await launchChrome(chromium);
 console.log(`# chrome on ${gpu}`);
 let failed = false;
+const only = opt('--only', null);
 for (const v of views) {
+  if (only && v.name !== only) continue;
   const ctx = await browser.newContext({ viewport: v.viewport, isMobile: v.isMobile, hasTouch: v.hasTouch, deviceScaleFactor: v.deviceScaleFactor });
   const page = await ctx.newPage();
   const problems = [];
@@ -111,7 +114,7 @@ for (const v of views) {
       }
       if (op === 'cell') {
         // a board tile: its accessible target (ui.target) over the tile
-        const re = new RegExp('^' + esc(a));
+        const re = a instanceof RegExp ? a : new RegExp('^' + esc(a));
         const btn = page.getByRole('button', { name: re });
         await press((await btn.count()) ? btn.first() : page.getByText(re).first());
       }
@@ -119,11 +122,15 @@ for (const v of views) {
       if (op === 'until') {
         let ok = false;
         for (let i = 0; i < 60 && !ok; i++) { ok = await seen(a); if (!ok) await page.waitForTimeout(500); }
-        if (!ok) problems.push(`never saw "${a}"`);
+        if (!ok) {
+          problems.push(`never saw "${a}"`);
+          const names = await page.getByRole('button').evaluateAll((els) => els.map((e) => e.getAttribute('aria-label') || e.textContent).filter((n) => n && !/: empty$|\(fixed\)$/.test(n))).catch(() => []);
+          problems.push(`  buttons: ${names.join(' | ').slice(0, 900)}`);
+        }
       }
       if (op === 'hints') {
         let ok = false;
-        for (let i = 0; i < 80 && !ok; i++) {
+        for (let i = 0; i < 120 && !ok; i++) {
           // the last hint ends the round: the results replace the rail while the loop looks
           await press(page.getByRole('button', { name: 'Hint (H)', exact: true }).first()).catch(() => undefined);
           await page.waitForTimeout(350);

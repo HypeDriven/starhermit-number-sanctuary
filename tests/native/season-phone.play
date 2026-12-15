@@ -1,0 +1,17 @@
+# Phone portrait: solve the first seasonal grid and reopen the picker to see the saved clear.
+# viewport 390x844@1
+until 300 Mistakes 0
+touch =Season
+until 90 0/5 grids solved
+touch =Grid 1 · Easy
+until 90 Easy
+repeat 650 until Sanctuary complete
+  touch Hint (H)
+  frames 1
+end
+until 90 Total
+save season-results
+touch =Season
+until 90 1/5 grids solved
+expect ✓ Grid 1 · Easy
+save season-progress

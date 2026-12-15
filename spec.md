@@ -16,7 +16,7 @@ digit you set is a tile pressed into the floor and the wrong digit is refused be
 | Players | 1; personal bests per difficulty, and a high-score leaderboard for signed-in players |
 | Session length | 4–20 min per grid (Easy ≈ 4–8 min, Hard ≈ 12–25 min); resumable, so a session can be one cell long |
 | Platforms | StarHermit engine script game: natively in the StarHermit client, in browsers through the engine's web runtime; desktop and phones, portrait and landscape |
-| Engine | StarHermit engine 1.55.0, host API 1.55 (`starhermit.txt`: `engine.version=1.55.0`, `engine.minor=55`, capabilities `platform, storage, clipboard`) |
+| Engine | StarHermit engine 1.62.0, host API 1.62 (`starhermit.txt`: `engine.version=1.62.0`, `engine.minor=62`, capabilities `platform, storage, clipboard`) |
 | Rendering | `starhermit:scene` (three.js r185-parity scene graph) for the courtyard; `starhermit:ui` for the top bar, panels, overlays and dialog; `starhermit:draw` for the board digits |
 | Persistence | The engine's `saves` store (device + the player's cloud slot); the Mute choice in the engine's game `settings` |
 
@@ -85,8 +85,9 @@ the temple-bell bloom plays, all tiles repaint, the ring disappears and the scor
 
 An 81-cell grid indexed `0..80`, `row = floor(i/9)`, `col = i%9`, `box = floor(r/3)*3 + floor(c/3)`.
 A round (`src/round.js`) holds `grid` (the solution), `board` (current values, 0 empty), `given`
-(clue flags), `notes` (a set of marked cells), `selected`, `mistakes`, `moves`, `hints`, `elapsedMs`,
-`gameOver` and `completedElapsed`. A cell is a clue, a player digit, a marked empty, or empty.
+(clue flags), `notes` (a candidate bitmask per empty cell), `selected`, `mistakes`, `moves`, `hints`,
+`elapsedMs`, `gameOver` and `completedElapsed`. Selecting a cell lights the other cells in its row,
+column and box. Picking a digit lights all placed copies. Clashes have their own warning color.
 
 ### Puzzle construction
 
@@ -94,7 +95,8 @@ A round (`src/round.js`) holds `grid` (the solution), `board` (current values, 0
    candidate list per cell. Same seed ⇒ identical grid.
 2. `makePuzzle(grid, seed, target)` clears cells in a seeded order only while `countSolutions(p, 2)
    === 1` still holds, stopping at `target` removals: every puzzle has exactly one solution.
-3. `target` by difficulty: **easy 40, medium 50, hard 56**.
+3. Generated targets are **Quick 32, Easy 40, Medium 50, Hard 56**. Expert uses 23-clue layouts.
+   Master uses 20–21 clues. Seeded row, column and digit permutations preserve each layout's unique solution.
 
 ### Legal actions
 
@@ -103,7 +105,7 @@ A round (`src/round.js`) holds `grid` (the solution), `board` (current values, 0
 | Select cell | not paused, not solved |
 | Enter digit 1–9 | a cell is selected and it is not a clue |
 | Erase | selected, not a clue |
-| Toggle mark | selected, cell empty |
+| Toggle candidate | Pencil mode is on and the selected cell is empty |
 | Hint | not paused, not solved |
 | Clear / Restart / mode tab | always |
 | Pause / Resume | not solved |
@@ -112,34 +114,35 @@ A round (`src/round.js`) holds `grid` (the solution), `board` (current values, 0
 ### Resolution of a digit entry (`enterDigit`)
 
 1. Nothing happens if paused, solved, or nothing selected.
-2. A clue → invalid sound and red flash, **no mistake counted**.
+2. A clue is fixed. Choosing a pad digit can still highlight its copies.
 3. The cell already holds `d` → treated as an erase.
-4. `isLegal(cell, d)` checks the row, column and box against the *current board*. Failure →
-   `mistakes++`, invalid sound, red flash for 220 ms.
-5. Success → the digit is set (`moves++` when the cell was empty; its mark is cleared), place sound.
+4. `isLegal(cell, d)` checks the row, column and box against the current board. A clash counts a mistake.
+   Auto-check refuses it with a brief flash. With auto-check off, the digit stays and both copies remain marked.
+5. A placement clears all notes in that cell, removes that digit from the other cells in its houses,
+   increments `moves` for a previously empty cell, and plays the place sound.
 6. `isSolved()` re-validates all 27 groups; true ends the round.
 
 ### Scoring (`scoreParts`)
 
 ```
-weight        = easy 10 | medium 20 | hard 30
+weight        = quick 5 | easy 10 | medium 20 | hard 30 | expert 40 | master 50
 placed        = weight × moves
 mistakePenalty= −5 × mistakes
 hintPenalty   = −25 × hints
-solveBonus    = (solved ? 100 × weight / 10 : 0)      → 100 / 200 / 300
-timeBonus     = (solved ? max(0, 600 − elapsedSeconds) : 0)
+solveBonus    = (solved ? 100 × weight / 10 : 0)
+timeBonus     = (timed solve ? max(0, 600 − elapsedSeconds) : 0)
 total         = placed + mistakePenalty + hintPenalty + solveBonus + timeBonus
 ```
 
-The results overlay prints exactly those six lines. `best[difficulty]` keeps the highest total per
-difficulty and appears in the status line as `· Best N`.
+The results show the score breakdown and earned trophies or medals. The status line shows the best
+score. Records and the practice picker show the fastest timed solve for each difficulty.
 
 ### Progress, terminal state, clock
 
 Progress = player cells holding the *correct* digit ÷ player cells (it can move backwards). The only
 terminal state is solved; there is no loss condition. The round clock (`elapsedMs`) advances by the
-runtime's fixed steps while a round runs unpaused, the Settings dialog is closed and the runtime's
-Options are closed; the solve freezes it.
+runtime's fixed steps while a round runs unpaused and dialogs are closed. Settings can hide and stop
+the clock. A round played with the clock off is ineligible for a best time or time bonus.
 
 ### RNG and seeding
 
@@ -151,26 +154,30 @@ player's digits; the puzzle is regenerated on restore.
 
 ### Undo and hints
 
-No undo stack. Erase (Backspace / Delete / `0` / the Erase button / re-pressing the digit) reverses a
-cell; Clear empties every player cell, zeroes the counters and restarts the clock. A hint fills the
-selected cell if it is a player cell that is empty or wrong, else the first such cell, selects it and
-counts a hint (and a move when the cell was empty).
+Undo and Redo restore entries and note changes while the clock keeps running. Clear empties every
+player cell and resets the round. Hint highlights a cell and explains a single candidate, hidden
+single or elimination. The player presses Place this digit or Hint again to apply it. A conflicting
+or incorrect entry is flagged for review before the solver offers a forced placement.
 
 ---
 
 ## 5. Modes and progression
 
-Five tabs, always visible in the top bar. Choosing one plays the mode sound and starts a fresh round.
+Six tabs are visible in the top bar. Season opens the month's picker.
 
 | Mode | Difficulty | Target removals | Seed source |
 |---|---|---|---|
 | Learn | Easy | 40 | fresh per round |
 | Journey | Medium | 50 | fresh per round |
 | Daily | Hard | 56 | UTC date |
-| Practice | Easy | 40 | fresh per round |
+| Practice | Quick through Master | according to band | fresh per round |
 | Challenge | Hard | 56 | fresh per round |
+| Season | five progressively harder grids | according to puzzle | UTC month and puzzle index |
 
-Restart in Daily rebuilds the same grid. There are no unlocks; the only progression is the bests.
+Restart in Daily and Season rebuilds the same grid. Season Results offers the next unfinished grid.
+A Daily clear earns one trophy for the grid's
+UTC date. Clearing all five grids earns the medal for that UTC month. Records retains earned
+trophies and medals alongside times. Settings can switch to light stone without replacing the grid.
 
 ---
 
@@ -186,8 +193,9 @@ keys and pad buttons in the runtime's Options (F1).
 | `up` `down` `left` `right` | arrows, WASD | D-pad, left stick | Move the selection, clamped; from none, the centre cell |
 | `prevdigit` / `nextdigit` | `[` / `]` | LB / RB | Choose the number pad's digit (highlighted on the pad) |
 | `place` | Enter | South | Place the chosen pad digit |
-| `note` | N, U | North | Toggle the mark on the selected empty cell |
-| `hint` | H | Select | Hint |
+| `note` | N | North | Switch between placements and candidate notes |
+| `undo` / `redo` | U / Y | — | Step through changes without resetting time |
+| `hint` | H | Select | Explain a forced move or accept the current hint |
 | `clear` | C | LT | Clear all player digits |
 | `restart` | R | RT | New round of the mode |
 | `pause` | P | Start | Toggle pause |
@@ -196,7 +204,7 @@ keys and pad buttons in the runtime's Options (F1).
 
 **Pointer and touch.** A click or tap on a tile selects it (raycast against the 81 tiles); one on the
 board's surroundings clears the selection. Presses on panels, the top bar, overlays and the dialog go
-to the UI. The number pad, Erase and the six action buttons do the same as their keys; mode tabs
+to the UI. The number pad, Erase and the action buttons do the same as their keys; mode tabs
 switch modes.
 
 **Keys and UI focus.** At minor 20 the keys go to the board unless a widget has keyboard focus (Tab
@@ -224,7 +232,7 @@ start ──▶ playing ⇄ paused (overlay: Resume, Settings)
 **Status panel.** "Status", the status line (`Easy · 41/81 · Score 0 · Mistakes 0 · 0:04 · Best N`),
 the selected cell in words, the player's name and save state when signed in, and the progress bar.
 **Controls panel.** "Controls", the 3×3 number pad (a digit placed nine times dims) with Erase, the
-six action buttons (Mark and Mute show pressed when on), and the two info lines.
+action buttons (Mark and Mute show pressed when on), and two lines of help.
 **Overlays.** Paused: heading, hint line, Resume and Settings buttons. Results: "Sanctuary complete",
 the score breakdown, the leaderboard line when posting, "Press R for a new round."
 **Settings dialog.** Opening it pauses a running round. Account: *Sign in with StarHermit* with its
@@ -358,9 +366,9 @@ its placeholders, and that no row is unused.
 
 ## 12. StarHermit integration
 
-- **Manifest:** `name`, `description`, `owner`, `server=score-script.js`, `cover=cover.jpg`,
-  `launch=index.html`, `engine.api=1`, `engine.entry=native/main.ts`, `engine.version=1.55.0`,
-  `engine.minor=55`, `engine.capabilities=platform,storage,clipboard`, the actions and pad defaults.
+- **Manifest:** `name`, `description`, `owner`, `server=score-script.js`, `cover=cover.jpg`, `favicon=favicon.png`,
+  `launch=index.html`, `engine.api=1`, `engine.entry=native/main.ts`, `engine.version=1.62.0`,
+  `engine.minor=62`, `engine.capabilities=platform,storage,clipboard`, the actions and pad defaults.
 - **Player:** `player()`; signed in from the first frame in the client, or after the runtime's sign-in
   (Settings › Sign in). The status panel shows the display name and the save state (*Saving to cloud…*
   / *Cloud save synced* / *Cloud sync failed*). Signing out shows a toast; play continues locally.
@@ -396,7 +404,7 @@ its placeholders, and that no row is unused.
   the UI (top bar, status, controls, overlay, board targets, dialog, toasts), compute the playfield,
   run the button actions collected during the build, decide queued board presses (after the UI so
   `ui.pointerOver()` is this frame's), update the scene, draw the digits.
-- **Fixed steps** advance the round clock; nothing else simulates.
+- **Fixed steps** advance the round clock and the interpolated courtyard animation.
 - **Determinism:** a round is `(mode, seed)`; the Daily is a function of the date, which lets
   `tools/gen-plays.mjs` write a script that solves today's Daily through the UI.
 - **Budgets:** 81 tile meshes (four materials each, swapped by tier), ~110 scene objects, one digit
@@ -445,12 +453,8 @@ runtime's error screen or an unfinished round fails it.
 
 ## 16. Known limitations
 
-- **Marks are per-cell, not per-digit.**
-- **The five modes differ only by difficulty** (Learn has no lessons, Journey no ladder, Challenge no
-  constraints, Practice equals Learn).
-- **No undo stack;** Clear also zeroes the counters and restarts the clock.
+- Learn has no lessons, Journey has no ladder, and Challenge uses the classic rules.
 - **Progress can go backwards** (it measures correct cells against the solution).
-- **Hints reveal rather than teach.**
 - **No cap on mistakes or time.**
 - **Solo leaderboard scores are client-proposed** and range-checked by `score-script.js` (0–100,000),
   not re-derived on the server from the moves.
@@ -465,10 +469,9 @@ runtime's error screen or an unfinished round fails it.
 
 ## 17. Design intent not yet implemented
 
-1. **Per-digit pencil notes** inside empty tiles.
-2. **Mode-specific rules** — Learn lessons, a Journey ladder, Challenge constraints.
-3. **Reduced-motion gameplay feedback** — a persistent border instead of the 220 ms flash.
-4. **Hero lantern model** beside the board.
+1. **Mode-specific rules** — Learn lessons, a Journey ladder, Challenge constraints.
+2. **Reduced-motion gameplay feedback** — a persistent border instead of the 220 ms flash.
+3. **Hero lantern model** beside the board.
 
 
 
@@ -482,9 +485,9 @@ The string tables include complete regional variants for `en-SG`, `en-HK`, `en-B
 
 <!-- regional-localization:end -->
 
-## Engine 1.55.0
+## Engine 1.62.0
 
-Browser play uses the WebGPU-only StarHermit 1.55.0 web runtime. Automatic ray-traced shadows are enabled on supported Vulkan devices, with mapped-shadow fallbacks elsewhere. Packaging creates block-compressed runtime textures and compressed glTF copies, retaining original image fallbacks.
+Browser play uses StarHermit 1.62.0 with WebGPU and a WebGL 2 fallback. Automatic ray-traced shadows are enabled on supported Vulkan devices, with mapped-shadow fallbacks elsewhere. Packaging creates block-compressed runtime textures and compressed glTF copies, retaining original image fallbacks.
 
 Browser rendering uses the engine's asynchronous pipeline creation so newly encountered materials do not stall the page. Native play retains the engine's synchronous pipeline behavior.
 
@@ -492,4 +495,4 @@ Higher graphics tiers use native per-object motion blur for moving pieces and ef
 
 On engine 1.53.0 and later, browser play through WebGL 2 compiles a frame's shader programs together and holds that frame until they are linked, blends skinned meshes in one pass, reuses the window pass's depth, and uses a hardware WebGL 2 context when WebGPU's adapter is software.
 
-On engine 1.55.0 (host API minor 55), slow devices get the engine's resolution and quality budget at the lowest graphics levels.
+Graphics Options offers Auto and Custom. Auto adapts resolution to measured GPU work. The courtyard’s opaque materials opt out of projected decals, letting the engine reuse the scene depth for effects. Fireflies, lanterns and the selection ring render between fixed animation steps, and the puzzle clock keeps its fixed-step timing.
