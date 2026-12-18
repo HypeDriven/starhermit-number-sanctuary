@@ -12,7 +12,7 @@
     "metadataSource": "starhermit.txt",
     "createdAt": "2026-09-01T07:01:05.011997+00:00",
     "coverArtSource": "manifest",
-    "coverArtUpdatedAt": "2026-12-17T16:44:18.782889+00:00",
+    "coverArtUpdatedAt": "2026-12-18T18:45:08.632718+00:00",
     "submittedByUserId": "2712e04e-461b-4d23-81ae-e40b429128a8",
     "submittedByUsername": "starhermit",
     "hosting": {
@@ -22,9 +22,9 @@
       "pinnedCommitSha": null,
       "deployedCommitSha": null,
       "deployError": null,
-      "deployedAt": "2026-12-17T16:44:18.767873+00:00",
+      "deployedAt": "2026-12-18T18:45:08.617751+00:00",
       "externalLaunchUrl": null,
-      "engineVersion": "1.71.0",
+      "engineVersion": "1.72.0",
       "deployWarning": null
     },
     "description": "Solve Sudoku puzzles by filling a nine-by-nine grid so each row, column, and box contains every digit once.",
@@ -36,10 +36,10 @@
     "links": [],
     "isDisabled": false
   },
-  "publishedAt": "2026-12-17T16:44:19.416Z",
-  "sourceCommit": "25dc27a9c4f426615060dab6af26299789a68f9a",
-  "bytesReceived": 2522754,
-  "archiveSha256": "c3251a045074a43bcc34cc3fed92a5216cc06296b0ae7349677e2d9b08ff8099",
+  "publishedAt": "2026-12-18T18:45:08.759Z",
+  "sourceCommit": "45289529b7850a50cc15ecdb67b6dd6cb968468b",
+  "bytesReceived": 2522711,
+  "archiveSha256": "7101f9878efee439b5d548454dd703c765278c2a02cdd394c81a1faa6a7dec09",
   "indexSha256": "3435f7fc8623c647a760ec42c232e442db8485739992f9439d4ef1470558bf59",
   "result": {
     "staged": false,
@@ -48,10 +48,10 @@
     "clientPublished": true,
     "serverImageLoaded": false,
     "imageDigest": null,
-    "bytesReceived": 2522754,
+    "bytesReceived": 2522711,
     "mode": "replace",
     "filesRemoved": 0,
-    "engineVersion": "1.71.0",
+    "engineVersion": "1.72.0",
     "deployWarning": null
   },
   "liveVerification": {
